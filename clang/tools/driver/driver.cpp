@@ -18,6 +18,7 @@
 #include "clang/Config/config.h"
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/DriverDiagnostic.h"
+#include "clang/Driver/LLMFixit.h"
 #include "clang/Driver/ToolChain.h"
 #include "clang/Frontend/ChainedDiagnosticConsumer.h"
 #include "clang/Frontend/CompilerInvocation.h"
@@ -38,6 +39,7 @@
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/LLVMDriver.h"
 #include "llvm/Support/Path.h"
@@ -55,6 +57,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
+#include <unistd.h>
 
 using namespace clang;
 using namespace clang::driver;
@@ -405,14 +408,55 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
   int Res = 1;
   bool IsCrash = false;
   Driver::CommandStatus CommandStatus = Driver::CommandStatus::Ok;
+
+  // -Ewarning: determine max retries and whether the flag is active
+  unsigned EwarningMaxRetries = 5;
+  if (const char *MaxRetriesEnv = ::getenv("EWARNING_MAX_RETRIES")) {
+    unsigned Val;
+    if (!llvm::StringRef(MaxRetriesEnv).getAsInteger(10, Val))
+      EwarningMaxRetries = Val;
+  }
+  bool UseEwarning = C && C->getArgs().hasArg(options::OPT_Ewarning);
+
   // Pretend the first command failed if ReproStatus is Always.
   const Command *FailingCommand = nullptr;
   if (!C->getJobs().empty())
     FailingCommand = &*C->getJobs().begin();
-  if (C && !C->containsError()) {
+
+  for (unsigned Attempt = 0; Attempt <= EwarningMaxRetries; ++Attempt) {
+    if (!C || C->containsError())
+      break;
+
+    // -Ewarning: redirect stderr to a temp file so we can capture diagnostics
+    std::string StderrPath;
+    if (UseEwarning) {
+      SmallString<128> TmpPath;
+      int TmpFD;
+      if (!llvm::sys::fs::createTemporaryFile("ewarning-stderr", "txt", TmpFD,
+                                              TmpPath)) {
+        ::close(TmpFD);
+        StderrPath = std::string(TmpPath);
+        // StringRef must point to storage that outlives ExecuteCompilation
+        C->Redirect({std::nullopt, std::nullopt, StringRef(StderrPath)});
+      }
+    }
+
     SmallVector<std::pair<int, const Command *>, 4> FailingCommands;
     Res = TheDriver.ExecuteCompilation(*C, FailingCommands);
 
+    // -Ewarning: read captured stderr and print it
+    std::string DiagText;
+    if (UseEwarning && !StderrPath.empty()) {
+      if (auto Buf = llvm::MemoryBuffer::getFile(StderrPath))
+        DiagText = (*Buf)->getBuffer().str();
+      if (!DiagText.empty())
+        llvm::errs() << DiagText;
+      llvm::sys::fs::remove(StderrPath);
+    }
+
+    // Process failing commands
+    IsCrash = false;
+    CommandStatus = Driver::CommandStatus::Ok;
     for (const auto &P : FailingCommands) {
       int CommandRes = P.first;
       FailingCommand = P.second;
@@ -439,6 +483,51 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
       if (IsCrash)
         break;
     }
+
+    // Success
+    if (FailingCommands.empty()) {
+      if (Attempt > 0)
+        llvm::errs() << "\n\033[32m-Ewarning: compilation succeeded after "
+                     << Attempt << " fix(es)!\033[0m\n";
+      break;
+    }
+
+    // Don't try to LLM-fix crashes
+    if (IsCrash)
+      break;
+
+    // Not using -Ewarning, or last attempt — fall through to normal error handling
+    if (!UseEwarning || Attempt == EwarningMaxRetries)
+      break;
+
+    // Extract source path from the first failing command
+    StringRef SourcePath;
+    if (FailingCommand) {
+      const auto &Inputs = FailingCommand->getInputInfos();
+      for (const auto &II : Inputs) {
+        if (II.isFilename()) {
+          SourcePath = II.getFilename();
+          break;
+        }
+      }
+    }
+    if (SourcePath.empty()) {
+      llvm::errs() << "error: -Ewarning: could not determine source file\n";
+      break;
+    }
+
+    // Ask the LLM to fix it
+    llvm::errs() << "\n\033[33m-Ewarning: " << driver::getRetryMessage(Attempt)
+                 << "\033[0m\n\n";
+
+    if (!driver::attemptLLMFix(SourcePath, DiagText))
+      break;
+
+    // Rebuild compilation from scratch for retry
+    C.reset(TheDriver.BuildCompilation(Args));
+    FailingCommand = nullptr;
+    if (C && !C->getJobs().empty())
+      FailingCommand = &*C->getJobs().begin();
   }
 
   // Print the bug report message that would be printed if we did actually
