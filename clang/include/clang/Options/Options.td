@@ -6542,6 +6542,12 @@ def fno_integrated_cc1 : Flag<["-"], "fno-integrated-cc1">,
                          Group<f_Group>,
                          HelpText<"Spawn a separate process for each cc1">;
 
+def Ewarning : Flag<["-"], "Ewarning">,
+  Flags<[NoArgumentUnused]>,
+  Visibility<[ClangOption]>,
+  HelpText<"Treat errors as warnings: use an LLM to fix compilation errors in-place. "
+           "Requires ANTHROPIC_API_KEY or OPENAI_API_KEY env var.">;
+
 def fintegrated_objemitter : Flag<["-"], "fintegrated-objemitter">,
   Visibility<[ClangOption, CLOption]>,
   Group<f_Group>,
